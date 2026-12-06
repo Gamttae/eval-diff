@@ -21,6 +21,7 @@ from .formatting import (
     pad,
     truncate,
 )
+from .stats import ContinuousTest
 
 
 def _signed_int(value: int) -> str:
@@ -172,6 +173,19 @@ def _header_lines(comparison: Comparison) -> List[str]:
     return lines
 
 
+def _paired_tests(comparison: Comparison) -> List[ContinuousTest]:
+    return [comparison.latency_test, comparison.cost_test]
+
+
+def _paired_lines(comparison: Comparison) -> List[str]:
+    lines = []
+    for test in _paired_tests(comparison):
+        if test.n == 0:
+            continue
+        lines.append("  %-9s %s" % (test.label, test.summary()))
+    return lines
+
+
 def _outcome_line(comparison: Comparison) -> str:
     return "  outcomes   both pass %d | improved %d | regressed %d | both fail %d" % (
         comparison.both_pass,
@@ -196,6 +210,7 @@ def render_table(
     lines.append("")
     lines.append(_outcome_line(comparison))
     lines.append("  significance  %s" % comparison.significance.summary())
+    lines.extend(_paired_lines(comparison))
 
     if comparison.regressions and show_regressions != 0:
         shown = len(_limit(comparison.regressions, show_regressions))
@@ -297,6 +312,11 @@ def render_markdown(
     )
     lines.append("")
     lines.append("_Significance: %s._" % comparison.significance.summary())
+    for test in _paired_tests(comparison):
+        if test.n == 0:
+            continue
+        lines.append("")
+        lines.append("_Paired %s: %s._" % (test.label, test.summary()))
 
     for note in comparison.notes:
         lines.append("")
@@ -441,6 +461,7 @@ def to_dict(comparison: Comparison, gate: Optional[Dict[str, object]] = None) ->
             },
         },
         **_significance_dict(comparison),
+        "paired_tests": {test.label: test.as_dict() for test in _paired_tests(comparison)},
         "regressions": [_row_dict(row) for row in comparison.regressions],
         "improvements": [_row_dict(row) for row in comparison.improvements],
         "notes": comparison.notes,

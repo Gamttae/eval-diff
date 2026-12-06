@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .records import LoadedFile, Record
+from .stats import ContinuousTest, continuous_test
 
 ALPHA = 0.05
 Z_95 = 1.959963984540054
@@ -196,6 +197,12 @@ class Comparison:
     both_pass: int = 0
     both_fail: int = 0
     significance: Significance = field(default_factory=Significance)
+    latency_test: ContinuousTest = field(
+        default_factory=lambda: ContinuousTest(label="latency", unit="ms")
+    )
+    cost_test: ContinuousTest = field(
+        default_factory=lambda: ContinuousTest(label="cost", unit="usd")
+    )
     baseline_ci: Optional[Tuple[float, float]] = None
     candidate_ci: Optional[Tuple[float, float]] = None
     baseline_keys: Dict[str, Optional[str]] = field(default_factory=dict)
@@ -280,6 +287,24 @@ def compare(baseline: LoadedFile, candidate: LoadedFile) -> Comparison:
         b=len(comparison.regressions),
         c=len(comparison.improvements),
         p_value=mcnemar_exact_p(len(comparison.regressions), len(comparison.improvements)),
+    )
+    comparison.latency_test = continuous_test(
+        [
+            cand_record.latency_ms - base_record.latency_ms
+            for base_record, cand_record in zip(base_records, cand_records)
+            if base_record.latency_ms is not None and cand_record.latency_ms is not None
+        ],
+        label="latency",
+        unit="ms",
+    )
+    comparison.cost_test = continuous_test(
+        [
+            cand_record.cost - base_record.cost
+            for base_record, cand_record in zip(base_records, cand_records)
+            if base_record.cost is not None and cand_record.cost is not None
+        ],
+        label="cost",
+        unit="usd",
     )
 
     comparison.regressions.sort(key=lambda row: (-_score_drop(row), -_latency_rise(row), row.id))

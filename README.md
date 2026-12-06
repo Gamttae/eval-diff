@@ -11,7 +11,7 @@ three that matter. `eval-diff` shows both sides of that trade, sample by sample.
 
 ```console
 $ eval-diff examples/baseline.jsonl examples/candidate.jsonl --fail-on-regression
-eval-diff 0.1.1
+eval-diff 0.1.2
   baseline   examples/baseline.jsonl  (18 samples)
   candidate  examples/candidate.jsonl  (18 samples)
   matched    18 samples
@@ -30,6 +30,8 @@ Total tokens            1172           1207                    +35
 
   outcomes   both pass 12 | improved 2 | regressed 3 | both fail 1
   significance  p = 1.0000 (McNemar exact, 3 regressions vs 2 improvements); not significant (p >= 0.05); only 5 discordant pairs, too few to reach p < 0.05
+  latency   n = 18 paired; median +20.0 ms; Hodges-Lehmann +24.0 ms; bootstrap 95% CI +14.7 ms to +38.3 ms; Wilcoxon signed-rank p = 0.0002 (exact); sign test p = 0.0013 (16 up, 2 down); statistically significant (p < 0.05); rank-biserial r = +0.90 (large)
+  cost      n = 18 paired; median +0.000015 USD; Hodges-Lehmann +0.000015 USD; bootstrap 95% CI +0.000009 USD to +0.000027 USD; Wilcoxon signed-rank p = 0.0014 (exact); sign test p = 0.0023 (15 up, 2 down); statistically significant (p < 0.05); rank-biserial r = +0.82 (large)
 
 Regressions (pass -> fail): 3
 ID        Score         Latency          Expected                          Baseline output                   Candidate output
@@ -127,9 +129,61 @@ Read it honestly:
 - Fewer than 6 one-sided discordant pairs can never reach `p < 0.05`; the line says the count so a
   "not significant" on 18 samples is not mistaken for "no effect".
 - The test is about *pass/fail flips*, not score size: ten samples drifting from 1.00 to 0.99 are
-  invisible to it. It also says nothing about latency or cost.
+  invisible to it. Latency and cost have their own paired tests, described next.
 - Significance is reported, not gated. `--fail-on-regression` and `--max-drop` stay literal: one
   pass-to-fail sample fails the gate whether or not the test calls it significant.
+
+## Paired latency and cost
+
+McNemar answers "did pass/fail change?". Latency and cost are continuous, so each gets its own
+paired tests on the same matched samples, computed on `candidate - baseline` (positive means the
+candidate is slower or more expensive). Still standard library only:
+
+- **Wilcoxon signed-rank**, two-sided — exact below 26 non-zero pairs, normal approximation with a
+  tie correction above. This is the primary test.
+- **Sign test** next to it: it only counts how many pairs moved up and how many moved down, so a
+  couple of huge outliers cannot carry it. When the two disagree the line says so.
+- **Hodges-Lehmann** estimate (the median of the Walsh averages) in ms or USD — the typical shift,
+  in the metric's own unit, which is what people actually want to know.
+- **Paired bootstrap 95% CI** for the mean difference — 2000 resamples with a fixed seed, so the
+  same data always yields the same interval.
+- **Rank-biserial correlation** as the standardised effect size, labelled negligible / small /
+  medium / large; `cohens_dz` is in the JSON for readers who prefer it.
+
+```text
+  latency   n = 18 paired; median +20.0 ms; Hodges-Lehmann +24.0 ms; bootstrap 95% CI +14.7 ms to +38.3 ms; Wilcoxon signed-rank p = 0.0002 (exact); sign test p = 0.0013 (16 up, 2 down); statistically significant (p < 0.05); rank-biserial r = +0.90 (large)
+```
+
+Power and honesty:
+
+- Pairs where either side lacks the metric are skipped, so `n` can be smaller than `matched`.
+  `n = 0` hides the line; `n = 1` says it cannot be tested.
+- With fewer than 6 non-zero pairs the test cannot reach `p < 0.05`; the line reports `n` so a
+  "not significant" is read as "not enough data", not "no slowdown".
+- Zero differences are dropped by the signed-rank test (reported as part of the sign-test counts)
+  and kept by the bootstrap.
+- These tests are reported, not gated: latency and cost never fail the build by themselves.
+- Cost tests are at the sample-cost scale, so look at the bootstrap interval in USD rather than the
+  p-value alone when the per-sample amounts are tiny.
+
+In `--format json` the block is `paired_tests.latency` / `paired_tests.cost`:
+
+```json
+"paired_tests": {
+  "latency": {
+    "label": "latency", "unit": "ms", "n": 18,
+    "mean_diff": 25.56, "median_diff": 20.0, "hodges_lehmann": 24.0,
+    "bootstrap_ci95": {"method": "paired-percentile-bootstrap", "resamples": 2000,
+                       "seed": 20240517, "low": 14.72, "high": 38.28},
+    "wilcoxon_signed_rank": {"p_value": 0.000221, "method": "exact",
+                            "w_plus": 162.5, "w_minus": 8.5, "alpha": 0.05},
+    "sign_test": {"p_value": 0.001312, "positive": 16, "negative": 2, "zeros": 0},
+    "effect_size": {"rank_biserial": 0.90, "cohens_dz": 0.97, "magnitude": "large"},
+    "significant": true,
+    "verdict": "statistically significant (p < 0.05)"
+  }
+}
+```
 
 ## CI gate
 
@@ -176,8 +230,8 @@ eval-diff base.jsonl cand.jsonl --format json -o diff.json
 
 The JSON report carries the raw numbers (no pre-formatted strings), the detected key map, both
 runs' sample counts, every regression and improvement with expected/baseline/candidate text,
-the `significance` block and `accuracy_ci95` intervals described above, and a `gate` object with
-`failed` and `reasons`.
+the `significance` block, the `paired_tests` blocks for latency and cost, the `accuracy_ci95`
+intervals described above, and a `gate` object with `failed` and `reasons`.
 
 ## How the comparison works
 
@@ -209,14 +263,15 @@ the `significance` block and `accuracy_ci95` intervals described above, and a `g
 - **Field detection is heuristic.** Two files with differently named fields are handled
   independently, which is usually helpful — but pass `--id-key` and friends when the guess is
   wrong, and check `detected_keys` in the JSON output.
-- **One significance test, on pass/fail only.** The exact McNemar test compares the pass/fail
-  outcomes of matched samples. It does not look at score magnitude, latency, cost, or a suite of
-  multiple comparisons, and it cannot rescue an eval set that is too small or too easy.
+- **One pass/fail test, two continuous tests, all reported only.** The exact McNemar test compares
+  the pass/fail outcomes of matched samples. The Wilcoxon signed-rank and sign tests cover paired
+  latency and cost. None of them look at score magnitude or run a multiple-comparison correction,
+  and none of them can rescue an eval set that is too small or too easy.
 
 ## Development
 
 ```bash
-python -m pytest        # 189 tests
+python -m pytest        # 225 tests
 python -m ruff check .
 ```
 
