@@ -234,7 +234,7 @@ class TestCompare:
             [{"id": "a", "score": 0.9}],
         )
         result = compare(base, cand)
-        assert any("pass = score >= 0.5" in note for note in result.notes)
+        assert any("pass was inferred as score >= 0.5" in note for note in result.notes)
 
     def test_notes_score_fallback(self, write_jsonl):
         base, cand = pair(

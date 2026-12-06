@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+from eval_diff import __version__
 from eval_diff.compare import compare
 from eval_diff.formatting import display_width, fmt_change, fmt_pp, pct_change, truncate
 from eval_diff.records import load_records
@@ -63,7 +64,7 @@ class TestFormatting:
 class TestTable:
     def test_header_and_metrics(self, comparison):
         text = render_table(comparison)
-        assert text.startswith("eval-diff 0.1.0")
+        assert text.startswith("eval-diff %s" % __version__)
         assert "baseline" in text
         assert "Accuracy" in text
         assert "83.3% (15/18)" in text
@@ -121,7 +122,7 @@ class TestTable:
         )
         text = render_table(compare(base, cand))
         assert "note" in text
-        assert "pass = score >= 0.5" in text
+        assert "pass was inferred as score >= 0.5" in text
 
     def test_missing_samples_listed(self, write_jsonl):
         base, cand = pair(
@@ -186,7 +187,7 @@ class TestJson:
     def test_schema(self, comparison):
         payload = json.loads(render_json(comparison))
         assert payload["tool"] == "eval-diff"
-        assert payload["version"] == "0.1.0"
+        assert payload["version"] == __version__
         assert payload["schema"] == 1
         assert payload["matched"] == 18
 

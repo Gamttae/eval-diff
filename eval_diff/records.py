@@ -308,6 +308,8 @@ class LoadedFile:
     id_source: str
     score_threshold: Optional[float]
     score_fallback_count: int = 0
+    threshold_inferred: bool = False
+    score_max: Optional[float] = None
 
     @property
     def count(self) -> int:
@@ -380,8 +382,12 @@ def load_records(
 
     scores = [to_float(doc.get(keys.score)) for _, doc in docs] if keys.score else []
     threshold = pass_threshold
+    threshold_inferred = False
     if threshold is None:
         threshold = default_threshold(scores) if keys.score else 1.0
+        threshold_inferred = keys.score is not None and keys.passed is None
+    usable_scores = [value for value in scores if value is not None]
+    score_max = max(usable_scores) if usable_scores else None
 
     uses_row_ids = keys.id is None
     records: Dict[str, Record] = {}
@@ -433,6 +439,9 @@ def load_records(
         records[record_id] = record
         order.append(record_id)
 
+    if pass_threshold is None and fallback_count:
+        threshold_inferred = True
+
     return LoadedFile(
         path=path,
         records=records,
@@ -441,4 +450,6 @@ def load_records(
         id_source=id_source,
         score_threshold=threshold if keys.score and (not keys.passed or fallback_count) else None,
         score_fallback_count=fallback_count,
+        threshold_inferred=threshold_inferred and threshold is not None,
+        score_max=score_max,
     )

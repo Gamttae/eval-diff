@@ -11,7 +11,7 @@ three that matter. `eval-diff` shows both sides of that trade, sample by sample.
 
 ```console
 $ eval-diff examples/baseline.jsonl examples/candidate.jsonl --fail-on-regression
-eval-diff 0.1.0
+eval-diff 0.1.1
   baseline   examples/baseline.jsonl  (18 samples)
   candidate  examples/candidate.jsonl  (18 samples)
   matched    18 samples
@@ -29,6 +29,7 @@ Cost / sample        $0.0006        $0.0006  +0.000018 USD (+3.1%)
 Total tokens            1172           1207                    +35
 
   outcomes   both pass 12 | improved 2 | regressed 3 | both fail 1
+  significance  p = 1.0000 (McNemar exact, 3 regressions vs 2 improvements); not significant (p >= 0.05); only 5 discordant pairs, too few to reach p < 0.05
 
 Regressions (pass -> fail): 3
 ID        Score         Latency          Expected                          Baseline output                   Candidate output
@@ -85,8 +86,50 @@ eval-diff base.jsonl cand.jsonl \
 
 **Scores without a pass field.** If a file has a score but no boolean — or an individual record
 is missing the boolean — a sample passes when `score >= --pass-threshold`. The default is `0.5`
-when every score sits in `0..1`, otherwise `1.0` (0..100 scales). The report prints a note
-whenever this happens, so nobody has to guess why a 0.8 was counted as a pass.
+when every score sits in `0..1`, otherwise `1.0` (0..100 scales).
+
+That default is a guess, so when it is used and you did not pass `--pass-threshold`, `eval-diff`
+says so twice: a `warning:` line on stderr (so a CI log shows it) and a `note` line in the report
+that names the threshold and the largest score seen, for example
+
+```console
+eval-diff: warning: no pass field and --pass-threshold was not given, so pass/fail was inferred
+from the score (baseline: score >= 1, candidate: score >= 1). Pass --pass-threshold VALUE
+(0.5 on a 0..1 score, 70 on a 0..100 score) to set the cut explicitly.
+```
+
+A 0..100 score file with no `--pass-threshold` therefore reads as "score >= 1", which is almost
+never what you meant — pass the threshold. Once `--pass-threshold` is given, the warning stops and
+the note only lists records where the pass field itself was unusable.
+
+## Significance
+
+Accuracy on a small eval set moves by luck. The report adds one line for the paired outcomes of
+the matched samples — a two-sided **exact McNemar test**:
+
+- `b` = baseline pass, candidate fail (a regression)
+- `c` = baseline fail, candidate pass (an improvement)
+- Under "no real change", `b` and `c` split 50/50, so `p = 2 * P(X <= min(b, c))` with
+  `X ~ Binomial(b + c, 1/2)` — exact, via `math.comb`, no chi-square approximation.
+
+```text
+  significance  p = 0.0078 (McNemar exact, 8 regressions vs 0 improvements); statistically significant (p < 0.05)
+```
+
+It is shown in the table (`significance` line), in the Markdown report (`_Significance: ..._`) and
+in `--format json` as `significance` (`test`, `alpha`, `discordant`, `p_value`, `significant`,
+`verdict`). The JSON also carries a 95% **Wilson** interval per side in `accuracy_ci95`, which stays
+inside 0–100% where a normal interval would not.
+
+Read it honestly:
+
+- With no discordant pairs (`b + c == 0`) there is nothing to test: `p = n/a`, and the line says so.
+- Fewer than 6 one-sided discordant pairs can never reach `p < 0.05`; the line says the count so a
+  "not significant" on 18 samples is not mistaken for "no effect".
+- The test is about *pass/fail flips*, not score size: ten samples drifting from 1.00 to 0.99 are
+  invisible to it. It also says nothing about latency or cost.
+- Significance is reported, not gated. `--fail-on-regression` and `--max-drop` stay literal: one
+  pass-to-fail sample fails the gate whether or not the test calls it significant.
 
 ## CI gate
 
@@ -133,7 +176,8 @@ eval-diff base.jsonl cand.jsonl --format json -o diff.json
 
 The JSON report carries the raw numbers (no pre-formatted strings), the detected key map, both
 runs' sample counts, every regression and improvement with expected/baseline/candidate text,
-and a `gate` object with `failed` and `reasons`.
+the `significance` block and `accuracy_ci95` intervals described above, and a `gate` object with
+`failed` and `reasons`.
 
 ## How the comparison works
 
@@ -165,13 +209,14 @@ and a `gate` object with `failed` and `reasons`.
 - **Field detection is heuristic.** Two files with differently named fields are handled
   independently, which is usually helpful — but pass `--id-key` and friends when the guess is
   wrong, and check `detected_keys` in the JSON output.
-- **No score distribution tests.** This is a diff tool; significance testing belongs in your eval
-  harness.
+- **One significance test, on pass/fail only.** The exact McNemar test compares the pass/fail
+  outcomes of matched samples. It does not look at score magnitude, latency, cost, or a suite of
+  multiple comparisons, and it cannot rescue an eval set that is too small or too easy.
 
 ## Development
 
 ```bash
-python -m pytest        # 164 tests
+python -m pytest        # 189 tests
 python -m ruff check .
 ```
 

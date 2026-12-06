@@ -136,6 +136,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             latency_unit=args.latency_unit,
         )
         comparison = compare(baseline, candidate)
+        if args.pass_threshold is None:
+            inferred = [
+                (name, loaded.score_threshold)
+                for name, loaded in (("baseline", baseline), ("candidate", candidate))
+                if loaded.threshold_inferred
+            ]
+            if inferred:
+                print(
+                    "eval-diff: warning: no pass field and --pass-threshold was not given, so "
+                    "pass/fail was inferred from the score (%s). Pass --pass-threshold VALUE "
+                    "(0.5 on a 0..1 score, 70 on a 0..100 score) to set the cut explicitly."
+                    % ", ".join("%s: score >= %g" % item for item in inferred),
+                    file=sys.stderr,
+                )
         reasons = gate_failures(comparison, args.fail_on_regression, args.max_drop)
         if comparison.matched == 0 and (args.fail_on_regression or args.max_drop is not None):
             reasons.append("no sample ids in common, so the gate cannot be evaluated")

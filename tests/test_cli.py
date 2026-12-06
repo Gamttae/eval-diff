@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+from eval_diff import __version__
 from eval_diff.cli import main
 
 EXAMPLES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples")
@@ -20,7 +21,7 @@ class TestExitCodes:
     def test_ok_by_default(self, capsys):
         code, out, err = run(capsys, BASELINE, CANDIDATE)
         assert code == 0
-        assert "eval-diff 0.1.0" in out
+        assert "eval-diff %s" % __version__ in out
         assert err == ""
 
     def test_gate_fails_on_regression(self, capsys):
@@ -72,7 +73,7 @@ class TestExitCodes:
         with pytest.raises(SystemExit) as excinfo:
             main(["--version"])
         assert excinfo.value.code == 0
-        assert "eval-diff 0.1.0" in capsys.readouterr().out
+        assert "eval-diff %s" % __version__ in capsys.readouterr().out
 
     def test_invalid_json_exit_one(self, capsys, write_text):
         bad = write_text("{oops\n")

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .records import LoadedFile, Record
+
+ALPHA = 0.05
+Z_95 = 1.959963984540054
 
 
 def percentile(values: Sequence[float], q: float) -> Optional[float]:
@@ -20,6 +24,91 @@ def percentile(values: Sequence[float], q: float) -> Optional[float]:
     upper = min(lower + 1, len(ordered) - 1)
     fraction = position - lower
     return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+
+def wilson_interval(successes: int, samples: int, z: float = Z_95) -> Optional[Tuple[float, float]]:
+    """Wilson score interval for a binomial proportion, or ``None`` without samples.
+
+    Unlike the textbook normal interval it stays inside ``[0, 1]`` and still says something
+    useful at 100% or 0% accuracy, which is the usual state of a small eval set.
+    """
+    if samples <= 0:
+        return None
+    p = successes / float(samples)
+    denominator = 1.0 + z * z / samples
+    centre = (p + z * z / (2.0 * samples)) / denominator
+    margin = z * math.sqrt(p * (1.0 - p) / samples + z * z / (4.0 * samples * samples))
+    margin /= denominator
+    return (max(0.0, centre - margin), min(1.0, centre + margin))
+
+
+def mcnemar_exact_p(b: int, c: int) -> Optional[float]:
+    """Two-sided exact McNemar p-value from the two discordant pair counts.
+
+    ``b`` is baseline-pass/candidate-fail and ``c`` is baseline-fail/candidate-pass.  Under
+    the null hypothesis the discordant pairs split 50/50, so the two-sided p-value is
+    ``2 * P(X <= min(b, c))`` for ``X ~ Binomial(b + c, 1/2)``, computed exactly with
+    ``math.comb`` instead of a chi-square approximation that breaks down below ~25 pairs.
+    Returns ``None`` when there is no discordant pair (nothing to test).
+    """
+    total = b + c
+    if total <= 0:
+        return None
+    k = min(b, c)
+    tail = sum(math.comb(total, index) for index in range(k + 1))
+    return min(1.0, 2.0 * tail / float(2**total))
+
+
+@dataclass
+class Significance:
+    """McNemar exact test on the paired pass/fail outcomes of the matched samples."""
+
+    b: int = 0
+    c: int = 0
+    p_value: Optional[float] = None
+    alpha: float = ALPHA
+
+    @property
+    def discordant(self) -> int:
+        return self.b + self.c
+
+    @property
+    def significant(self) -> bool:
+        return self.p_value is not None and self.p_value < self.alpha
+
+    @property
+    def verdict(self) -> str:
+        if self.p_value is None:
+            return "no discordant pairs, so there is nothing to test"
+        if self.significant:
+            return "statistically significant (p < %g)" % self.alpha
+        return "not significant (p >= %g)" % self.alpha
+
+    def summary(self) -> str:
+        """One line for the table and the Markdown report."""
+        if self.p_value is None:
+            return "p = n/a (McNemar exact, no discordant pairs); no difference to test"
+        text = "p = %s (McNemar exact, %d regression%s vs %d improvement%s); %s" % (
+            format_p_value(self.p_value),
+            self.b,
+            "" if self.b == 1 else "s",
+            self.c,
+            "" if self.c == 1 else "s",
+            self.verdict,
+        )
+        if not self.significant and 0 < self.discordant < 6:
+            text += "; only %d discordant pair%s, too few to reach p < %g" % (
+                self.discordant,
+                "" if self.discordant == 1 else "s",
+                self.alpha,
+            )
+        return text
+
+
+def format_p_value(value: float) -> str:
+    if value < 0.0001:
+        return "< 0.0001"
+    return "%.4f" % value
 
 
 @dataclass
@@ -106,6 +195,9 @@ class Comparison:
     improvements: List[DiffRow] = field(default_factory=list)
     both_pass: int = 0
     both_fail: int = 0
+    significance: Significance = field(default_factory=Significance)
+    baseline_ci: Optional[Tuple[float, float]] = None
+    candidate_ci: Optional[Tuple[float, float]] = None
     baseline_keys: Dict[str, Optional[str]] = field(default_factory=dict)
     candidate_keys: Dict[str, Optional[str]] = field(default_factory=dict)
     notes: List[str] = field(default_factory=list)
@@ -182,6 +274,13 @@ def compare(baseline: LoadedFile, candidate: LoadedFile) -> Comparison:
 
     comparison.base = summarise(base_records)
     comparison.cand = summarise(cand_records)
+    comparison.baseline_ci = wilson_interval(comparison.base.passed, comparison.base.samples)
+    comparison.candidate_ci = wilson_interval(comparison.cand.passed, comparison.cand.samples)
+    comparison.significance = Significance(
+        b=len(comparison.regressions),
+        c=len(comparison.improvements),
+        p_value=mcnemar_exact_p(len(comparison.regressions), len(comparison.improvements)),
+    )
 
     comparison.regressions.sort(key=lambda row: (-_score_drop(row), -_latency_rise(row), row.id))
     comparison.improvements.sort(key=lambda row: (-_score_gain(row), -_latency_rise(row), row.id))
@@ -198,16 +297,32 @@ def compare(baseline: LoadedFile, candidate: LoadedFile) -> Comparison:
             )
         )
     for name, loaded in (("baseline", baseline), ("candidate", candidate)):
-        if loaded.score_threshold is not None:
-            if loaded.score_fallback_count:
-                comparison.notes.append(
-                    "%s: %d sample(s) had no usable pass field, so pass = score >= %g"
-                    % (name, loaded.score_fallback_count, loaded.score_threshold)
-                )
+        if loaded.score_threshold is None:
+            continue
+        if loaded.threshold_inferred:
+            range_note = ""
+            if loaded.score_max is not None:
+                range_note = " (scores run up to %g)" % loaded.score_max
+            if loaded.keys.passed is None:
+                lead = "%s: no pass field and no --pass-threshold was given" % name
             else:
-                comparison.notes.append(
-                    "%s: pass = score >= %g (no pass field)" % (name, loaded.score_threshold)
+                lead = (
+                    "%s: %d sample(s) had no usable pass field and no --pass-threshold was given"
+                    % (name, loaded.score_fallback_count)
                 )
+            comparison.notes.append(
+                "%s, so pass was inferred as score >= %g%s; pass --pass-threshold to "
+                "choose the cut yourself" % (lead, loaded.score_threshold, range_note)
+            )
+        elif loaded.score_fallback_count:
+            comparison.notes.append(
+                "%s: %d sample(s) had no usable pass field, so pass = score >= %g"
+                % (name, loaded.score_fallback_count, loaded.score_threshold)
+            )
+        else:
+            comparison.notes.append(
+                "%s: pass = score >= %g (no pass field)" % (name, loaded.score_threshold)
+            )
     if comparison.only_baseline or comparison.only_candidate:
         comparison.notes.append(
             "metrics use the %d samples present in both files; %d only in baseline, "

@@ -195,6 +195,7 @@ def render_table(
     lines.append(_table(["Metric", "Baseline", "Candidate", "Delta"], metric_rows))
     lines.append("")
     lines.append(_outcome_line(comparison))
+    lines.append("  significance  %s" % comparison.significance.summary())
 
     if comparison.regressions and show_regressions != 0:
         shown = len(_limit(comparison.regressions, show_regressions))
@@ -294,6 +295,8 @@ def render_markdown(
             comparison.both_fail,
         )
     )
+    lines.append("")
+    lines.append("_Significance: %s._" % comparison.significance.summary())
 
     for note in comparison.notes:
         lines.append("")
@@ -358,6 +361,32 @@ def _row_dict(row: DiffRow) -> Dict[str, Optional[str]]:
     }
 
 
+def _ci(value: Optional[Tuple[float, float]]) -> Optional[List[float]]:
+    return None if value is None else [value[0], value[1]]
+
+
+def _significance_dict(comparison: Comparison) -> Dict[str, object]:
+    significance = comparison.significance
+    return {
+        "significance": {
+            "test": "mcnemar-exact-2sided",
+            "alpha": significance.alpha,
+            "discordant": {
+                "baseline_pass_candidate_fail": significance.b,
+                "baseline_fail_candidate_pass": significance.c,
+            },
+            "p_value": significance.p_value,
+            "significant": significance.significant,
+            "verdict": significance.verdict,
+        },
+        "accuracy_ci95": {
+            "method": "wilson",
+            "baseline": _ci(comparison.baseline_ci),
+            "candidate": _ci(comparison.candidate_ci),
+        },
+    }
+
+
 def to_dict(comparison: Comparison, gate: Optional[Dict[str, object]] = None) -> Dict[str, object]:
     base = comparison.base
     cand = comparison.cand
@@ -411,6 +440,7 @@ def to_dict(comparison: Comparison, gate: Optional[Dict[str, object]] = None) ->
                 "mean": {"baseline": base.tokens_mean, "candidate": cand.tokens_mean},
             },
         },
+        **_significance_dict(comparison),
         "regressions": [_row_dict(row) for row in comparison.regressions],
         "improvements": [_row_dict(row) for row in comparison.improvements],
         "notes": comparison.notes,
