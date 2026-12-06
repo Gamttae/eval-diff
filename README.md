@@ -1,0 +1,178 @@
+# eval-diff
+
+**Point it at two LLM evaluation runs. It tells you exactly what broke.**
+
+`eval-diff` compares a baseline run and a candidate run of the same eval set — accuracy,
+latency, cost, and the individual samples that went from **pass to fail** — then exits
+non-zero so CI can block the change. Standard library only, Python 3.9+.
+
+Aggregate accuracy hides the damage: a prompt tweak can fix ten easy cases and break the
+three that matter. `eval-diff` shows both sides of that trade, sample by sample.
+
+```console
+$ eval-diff examples/baseline.jsonl examples/candidate.jsonl --fail-on-regression
+eval-diff 0.1.0
+  baseline   examples/baseline.jsonl  (18 samples)
+  candidate  examples/candidate.jsonl  (18 samples)
+  matched    18 samples
+
+Metric         Baseline       Candidate      Delta
+-------------  -------------  -------------  ---------------------
+Accuracy       83.3% (15/18)  77.8% (14/18)                -5.6 pp
+Passed                    15             14                     -1
+Regressions                -              3                      -
+Improvements               -              2                      -
+Latency p50           472 ms         490 ms       +18.5 ms (+3.9%)
+Latency p95          1122 ms        1179 ms       +56.7 ms (+5.1%)
+Total cost           $0.0103        $0.0106    +0.0003 USD (+3.1%)
+Cost / sample        $0.0006        $0.0006  +0.000018 USD (+3.1%)
+Total tokens            1172           1207                    +35
+
+  outcomes   both pass 12 | improved 2 | regressed 3 | both fail 1
+
+Regressions (pass -> fail): 3
+ID        Score         Latency          Expected                          Baseline output                   Candidate output
+--------  ------------  ---------------  --------------------------------  --------------------------------  --------------------------------
+summ-009  1.00 -> 0.00  1204 -> 1310 ms  The council approved the budg...  The council approved the budg...  The council debated the libra...
+qa-004    1.00 -> 0.00    611 -> 655 ms  Stanisław Lem                     Stanisław Lem                     Isaac Asimov
+code-007  1.00 -> 0.00    468 -> 502 ms  [0, 1, 2]                         [0, 1, 2]                         [1, 2, 3]
+
+Improvements (fail -> pass): 2
+  qa-016  0.00 -> 1.00
+  extract-011  0.50 -> 1.00
+eval-diff: gate failed: 3 regressions (pass -> fail)
+```
+
+The two files are in [`examples/`](examples). Regenerate them with
+`python examples/make_examples.py`.
+
+## Install
+
+```bash
+pip install git+https://github.com/Gamttae/eval-diff.git
+```
+
+No dependencies. Or run it straight from a checkout: `python -m eval_diff a.jsonl b.jsonl`.
+
+## Input: your own field names
+
+One JSON object per line. A JSON array also works, and both plain `.jsonl` and `.jsonl.gz` are
+read. Fields are detected from the records themselves, so most harnesses work without flags:
+
+```json
+{"id": "qa-004", "input": "Who wrote Solaris?", "expected": "Stanisław Lem", "output": "Isaac Asimov", "pass": false, "score": 0.0, "latency_ms": 655, "cost_usd": 0.00061, "tokens": 68}
+```
+
+| Concept | Recognised keys (first match wins) |
+| --- | --- |
+| sample id | `id`, `sample_id`, `case_id`, `example_id`, `test_id`, `item_id`, `key`, `name` |
+| pass/fail | `pass`, `passed`, `correct`, `is_correct`, `success`, `ok`, `is_pass` |
+| score | `score`, `grade`, `accuracy`, `value`, `reward` |
+| latency | `latency_ms`, `duration_ms`, `elapsed_ms`, `time_ms`, `latency`, `duration`, `elapsed`, `time`, `latency_s`, `duration_s` |
+| cost | `cost`, `cost_usd`, `price_usd`, `price`, `usd`, `total_cost` |
+| tokens | `tokens`, `total_tokens`, `token_count`, `completion_tokens`, `output_tokens`, `tokens_used` |
+| expected | `expected`, `reference`, `gold`, `target`, `label`, `answer`, `expected_output` |
+| model output | `output`, `prediction`, `completion`, `response`, `actual`, `model_output` |
+| input | `input`, `prompt`, `question`, `query`, `messages` |
+
+When several keys are present the one appearing in the most records wins, with the order above
+as the tie-break. Override any of them:
+
+```bash
+eval-diff base.jsonl cand.jsonl \
+  --id-key sample_id --pass-key status --latency-key ms --cost-key usd
+```
+
+**Scores without a pass field.** If a file has a score but no boolean — or an individual record
+is missing the boolean — a sample passes when `score >= --pass-threshold`. The default is `0.5`
+when every score sits in `0..1`, otherwise `1.0` (0..100 scales). The report prints a note
+whenever this happens, so nobody has to guess why a 0.8 was counted as a pass.
+
+## CI gate
+
+Exit codes are the contract:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | compared, gate passed (or no gate flags given) |
+| `1` | bad arguments or unreadable input |
+| `2` | gate failed |
+
+```yaml
+- name: Regression gate
+  run: |
+    pip install git+https://github.com/Gamttae/eval-diff.git
+    eval-diff runs/baseline.jsonl runs/candidate.jsonl \
+      --fail-on-regression --max-drop 2 \
+      --format markdown -o regression-report.md
+```
+
+`--max-drop` is in **percentage points** of accuracy: `2` allows 83.3% to fall to 78.9%, but
+not to 77.8%. Improvements never trip it. `--fail-on-regression` fails on a *single*
+pass-to-fail sample even when overall accuracy rises — that is usually the gate you want for
+prompt changes.
+
+Post the report on the pull request:
+
+```bash
+eval-diff base.jsonl cand.jsonl --format markdown > report.md
+gh pr comment "$PR" --body-file report.md
+```
+
+The Markdown table is plain GitHub-flavoured Markdown with the regression table truncated to
+`--show-regressions` rows (default 5; `-1` shows all).
+
+## Output formats
+
+```bash
+eval-diff base.jsonl cand.jsonl                          # terminal table (default)
+eval-diff base.jsonl cand.jsonl --format markdown        # PR comment
+eval-diff base.jsonl cand.jsonl --format json | jq .metrics.accuracy.delta_pp
+eval-diff base.jsonl cand.jsonl --format json -o diff.json
+```
+
+The JSON report carries the raw numbers (no pre-formatted strings), the detected key map, both
+runs' sample counts, every regression and improvement with expected/baseline/candidate text,
+and a `gate` object with `failed` and `reasons`.
+
+## How the comparison works
+
+- Samples are matched by id, exactly as strings. Duplicate ids are an error, because silently
+  keeping one of them is how wrong numbers get published. A file with no id field falls back to
+  row order and says so.
+- All metrics are computed on the **samples present in both files**. Extra samples on one side
+  are listed separately instead of inflating or deflating the comparison.
+- *Regression* = baseline pass, candidate fail. *Improvement* = baseline fail, candidate pass.
+  Both are shown with score and latency per side, sorted by score drop (then latency rise).
+- Latency p50/p95 are linear-interpolated percentiles of the per-sample values that are present.
+- Cost is summed from a per-sample cost field. If a file only has token counts, total tokens are
+  reported instead.
+
+## Caveats and limits
+
+- **Pass/fail is taken from your file.** `eval-diff` does not grade outputs, run an LLM judge, or
+  compare `expected` with `output` itself. Whatever wrote `pass` is the authority.
+- **String equality only for matching ids.** `"1"` and `1` are the same id; `"sample-1"` and
+  `"sample-01"` are not.
+- **Percentiles are descriptive.** With 18 samples, p95 is an interpolation between the top two
+  values, not a stable tail estimate. Use more samples before reading much into p95.
+- **Every sample weighs the same** in accuracy, regardless of token count or cost. It is task
+  accuracy, not a weighted score.
+- **Missing fields are skipped, not imputed.** If half the records lack `latency_ms`, the latency
+  rows use the half that has it; `--format json` reports the counts per side.
+- **The whole file is held in memory.** Fine for tens of thousands of samples; not built for
+  multi-gigabyte traces.
+- **Field detection is heuristic.** Two files with differently named fields are handled
+  independently, which is usually helpful — but pass `--id-key` and friends when the guess is
+  wrong, and check `detected_keys` in the JSON output.
+- **No score distribution tests.** This is a diff tool; significance testing belongs in your eval
+  harness.
+
+## Development
+
+```bash
+python -m pytest        # 164 tests
+python -m ruff check .
+```
+
+MIT licensed.
