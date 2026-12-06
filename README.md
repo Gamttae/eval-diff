@@ -11,7 +11,7 @@ three that matter. `eval-diff` shows both sides of that trade, sample by sample.
 
 ```console
 $ eval-diff examples/baseline.jsonl examples/candidate.jsonl --fail-on-regression
-eval-diff 0.1.2
+eval-diff 0.1.3
   baseline   examples/baseline.jsonl  (18 samples)
   candidate  examples/candidate.jsonl  (18 samples)
   matched    18 samples
@@ -226,12 +226,42 @@ eval-diff base.jsonl cand.jsonl                          # terminal table (defau
 eval-diff base.jsonl cand.jsonl --format markdown        # PR comment
 eval-diff base.jsonl cand.jsonl --format json | jq .metrics.accuracy.delta_pp
 eval-diff base.jsonl cand.jsonl --format json -o diff.json
+eval-diff base.jsonl cand.jsonl --format html > report.html         # self-contained report
+eval-diff base.jsonl cand.jsonl --html-out report.html              # table in CI + HTML artifact
 ```
 
 The JSON report carries the raw numbers (no pre-formatted strings), the detected key map, both
 runs' sample counts, every regression and improvement with expected/baseline/candidate text,
 the `significance` block, the `paired_tests` blocks for latency and cost, the `accuracy_ci95`
 intervals described above, and a `gate` object with `failed` and `reasons`.
+
+### HTML report
+
+`--format html` prints a single self-contained page and `--html-out PATH` writes it next to
+whatever format you asked for, so a CI job can keep its terminal table, post the Markdown and
+upload the HTML in one run:
+
+```bash
+eval-diff base.jsonl cand.jsonl --format markdown -o pr-comment.md --html-out report.html
+```
+
+The page is one file with no external requests (no CDN, fonts or images), so it opens offline
+and can be attached to a PR, a release or a ticket:
+
+- **KPI cards** for accuracy (baseline -> candidate and pp delta), the McNemar exact p-value
+  and verdict, the Wilson 95% CI for both sides, latency p50/p95 with deltas, total and
+  per-sample cost, the paired Wilcoxon signed-rank result for latency and cost (p-value,
+  method, Hodges-Lehmann estimate, bootstrap 95% CI, rank-biserial effect size) and the
+  outcome counts.
+- **A sample table** of every regression and improvement with id, status badge, score,
+  latency, per-sample cost, and the expected / baseline / candidate text side by side.
+- **Live filter and search** (inline vanilla JavaScript, no framework): type to narrow by id or
+  any output text, or filter to regressions or improvements. The match count updates as you
+  type, and the controls are hidden when printing.
+- **Gate banner** when `--fail-on-regression` or `--max-drop` fails, plus the same run notes
+  (inferred thresholds, row-order matching, missing samples) the other formats show.
+- **XSS-safe by construction.** Every id, path, expected value, model output and note goes
+  through `html.escape`, so a sample containing `<script>` is rendered as text.
 
 ## How the comparison works
 

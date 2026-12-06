@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import html
 import json
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
-from .compare import Comparison, DiffRow
+from .compare import Comparison, DiffRow, format_p_value
 from .formatting import (
     display_width,
     fmt_change,
@@ -21,7 +22,7 @@ from .formatting import (
     pad,
     truncate,
 )
-from .stats import ContinuousTest
+from .stats import ContinuousTest, describe_effect
 
 
 def _signed_int(value: int) -> str:
@@ -473,3 +474,375 @@ def to_dict(comparison: Comparison, gate: Optional[Dict[str, object]] = None) ->
 
 def render_json(comparison: Comparison, gate: Optional[Dict[str, object]] = None) -> str:
     return json.dumps(to_dict(comparison, gate), indent=2, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------- HTML report --
+
+
+def _esc(value: object) -> str:
+    """Escape any value for HTML text and attribute context (XSS-safe)."""
+    if value is None:
+        return ""
+    return html.escape(str(value), quote=True)
+
+
+def _html_p(value: Optional[float]) -> str:
+    if value is None:
+        return "n/a"
+    return "p = %s" % format_p_value(value)
+
+
+def _html_ci(interval: Optional[Tuple[float, float]]) -> str:
+    if interval is None:
+        return "n/a"
+    return "%.1f%% - %.1f%%" % (interval[0] * 100.0, interval[1] * 100.0)
+
+
+def _html_delta_ms(baseline: Optional[float], candidate: Optional[float]) -> str:
+    if baseline is None or candidate is None:
+        return ""
+    return "%s %s" % (fmt_delta_ms(candidate - baseline), fmt_change(baseline, candidate))
+
+
+def _html_delta_usd(baseline: Optional[float], candidate: Optional[float]) -> str:
+    if baseline is None or candidate is None:
+        return ""
+    return "%s %s" % (fmt_delta_usd(candidate - baseline), fmt_change(baseline, candidate))
+
+
+def _card(label: str, value: str, sub: str = "", tone: str = "") -> str:
+    css = "card" + (" " + tone if tone else "")
+    return (
+        '<div class="%s"><div class="label">%s</div><div class="value">%s</div>'
+        '<div class="sub">%s</div></div>' % (css, _esc(label), value, sub)
+    )
+
+
+def _continuous_card(test: ContinuousTest) -> str:
+    if test.n == 0:
+        return _card("%s (Wilcoxon)" % test.label.capitalize(), "n/a", "no paired samples")
+    if test.unit == "ms":
+        effect = fmt_delta_ms(test.hl)
+        ci = (
+            "%s to %s" % (fmt_delta_ms(test.ci95[0]), fmt_delta_ms(test.ci95[1]))
+            if test.ci95
+            else "n/a"
+        )
+    else:
+        effect = fmt_delta_usd(test.hl)
+        ci = (
+            "%s to %s" % (fmt_delta_usd(test.ci95[0]), fmt_delta_usd(test.ci95[1]))
+            if test.ci95
+            else "n/a"
+        )
+    magnitude = describe_effect(test.rank_biserial)
+    sub = "%s. Hodges-Lehmann %s, bootstrap 95%% CI %s, rank-biserial %s (%s), n=%d." % (
+        _esc(test.p_method or "wilcoxon"),
+        _esc(effect),
+        _esc(ci),
+        _esc("%+.2f" % test.rank_biserial if test.rank_biserial is not None else "n/a"),
+        _esc(magnitude),
+        test.n,
+    )
+    tone = "bad" if test.significant and (test.hl or 0) > 0 else ""
+    return _card("%s (Wilcoxon)" % test.label.capitalize(), _html_p(test.p_value), sub, tone)
+
+
+def _status_badge(kind: str) -> str:
+    if kind == "regressed":
+        return '<span class="badge regressed">regressed</span>'
+    return '<span class="badge improved">improved</span>'
+
+
+def _score_cell(row: DiffRow) -> str:
+    if row.score_baseline is None or row.score_candidate is None:
+        return '<span class="muted">n/a</span>'
+    return "%.2f &rarr; %.2f" % (row.score_baseline, row.score_candidate)
+
+
+def _clip_html(text: Optional[str], limit: int = 2000) -> str:
+    if not text:
+        return '<span class="muted">-</span>'
+    if len(text) <= limit:
+        return _esc(text)
+    return _esc(text[:limit]) + '<span class="muted">&hellip; (truncated)</span>'
+
+
+def _sample_row(row: DiffRow, kind: str) -> str:
+    cost = '<span class="muted">-</span>'
+    if row.cost_baseline is not None or row.cost_candidate is not None:
+        cost = "%s &rarr; %s" % (
+            _esc(fmt_usd(row.cost_baseline)),
+            _esc(fmt_usd(row.cost_candidate)),
+        )
+    return (
+        '<tr data-status="%s">'
+        "<td><code>%s</code></td>"
+        "<td>%s</td>"
+        "<td>%s</td>"
+        "<td>%s</td>"
+        "<td>%s</td>"
+        '<td class="text">%s</td>'
+        '<td class="text">%s</td>'
+        '<td class="text">%s</td>'
+        "</tr>"
+        % (
+            kind,
+            _esc(row.id),
+            _status_badge(kind),
+            _score_cell(row),
+            _esc(_latency_change(row)),
+            cost,
+            _clip_html(row.expected),
+            _clip_html(row.output_baseline),
+            _clip_html(row.output_candidate),
+        )
+    )
+
+
+_HTML_STYLE = """
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI",
+       Roboto, "Helvetica Neue", Arial, sans-serif; background: #f6f7f9; color: #1c1f23; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 17px; margin: 28px 0 10px; }
+a { color: #0b62c4; }
+.meta { color: #5b6470; margin: 0 0 18px; }
+.paths { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px;
+         word-break: break-all; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.card { background: #fff; border: 1px solid #e2e5ea; border-radius: 10px; padding: 12px 14px; }
+.card .label { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em;
+               color: #6a737d; }
+.card .value { font-size: 22px; font-weight: 650; margin: 4px 0 2px; }
+.card .sub { color: #5b6470; font-size: 12px; }
+.card.bad { border-color: #e7b4b4; background: #fff7f7; }
+.gate { margin: 18px 0 0; padding: 10px 14px; border-radius: 8px; font-weight: 600; }
+.gate.pass { background: #e9f7ee; color: #17663a; border: 1px solid #b9e3c8; }
+.gate.fail { background: #fdecec; color: #9c1c1c; border: 1px solid #f2c0c0; }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0 10px; }
+.controls input, .controls select { padding: 7px 10px; border: 1px solid #cfd4db;
+  border-radius: 7px;
+  font: inherit; background: #fff; color: inherit; }
+.controls input { min-width: 260px; }
+.count { color: #5b6470; font-size: 12.5px; }
+table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e2e5ea;
+        border-radius: 10px; overflow: hidden; }
+th, td { padding: 8px 10px; text-align: left; vertical-align: top;
+         border-bottom: 1px solid #eceff2; }
+th { background: #f1f3f6; font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em;
+     color: #5b6470; white-space: nowrap; }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: #fafbfc; }
+td.text { max-width: 320px; }
+td.text > div, td.text { overflow-wrap: anywhere; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px;
+         font-weight: 650; }
+.badge.regressed { background: #fdecec; color: #9c1c1c; }
+.badge.improved { background: #e9f7ee; color: #17663a; }
+.muted { color: #8b939c; }
+.empty { color: #6a737d; text-align: center; padding: 18px; }
+.notes ul { margin: 6px 0 0; padding-left: 20px; }
+.notes li { margin: 2px 0; }
+footer { margin-top: 28px; color: #8b939c; font-size: 12px; }
+@media print { body { background: #fff; padding: 0; } .controls { display: none; }
+  .card, table { break-inside: avoid; } }
+"""
+
+_HTML_SCRIPT = """
+(function () {
+  var search = document.getElementById('sample-search');
+  var status = document.getElementById('sample-status');
+  var count = document.getElementById('sample-count');
+  var rows = Array.prototype.slice.call(document.querySelectorAll('#samples tbody tr'));
+  if (!search || !status || !count) { return; }
+  function apply() {
+    var needle = search.value.toLowerCase();
+    var wanted = status.value;
+    var shown = 0;
+    rows.forEach(function (row) {
+      var text = row.textContent.toLowerCase();
+      var visible = (needle === '' || text.indexOf(needle) !== -1) &&
+                    (wanted === '' || row.getAttribute('data-status') === wanted);
+      row.hidden = !visible;
+      if (visible) { shown += 1; }
+    });
+    count.textContent = shown + ' / ' + rows.length + ' samples';
+  }
+  search.addEventListener('input', apply);
+  status.addEventListener('change', apply);
+  apply();
+})();
+"""
+
+
+def render_html(
+    comparison: Comparison,
+    gate: Optional[Dict[str, object]] = None,
+) -> str:
+    """Render a self-contained HTML report: KPI cards plus a searchable sample table.
+
+    Every value that comes from the input files (paths, ids, expected and generated text,
+    notes) goes through :func:`html.escape`, so a sample that contains ``<script>`` is shown
+    as text and never executed. The small filter script is inline and the stylesheet is
+    embedded, so the file works offline with no dependencies.
+    """
+    base = comparison.base
+    cand = comparison.cand
+    significance = comparison.significance
+
+    accuracy_value = "%s &rarr; %s" % (_esc(fmt_pct(base.accuracy)), _esc(fmt_pct(cand.accuracy)))
+    accuracy_sub = "%d/%d matched samples%s" % (
+        cand.passed,
+        cand.samples,
+        " &middot; "
+        + _esc(fmt_pp(comparison.delta_pp / 100.0 if comparison.delta_pp is not None else None))
+        if comparison.delta_pp is not None
+        else "",
+    )
+    cards = [
+        _card(
+            "Accuracy",
+            accuracy_value,
+            accuracy_sub,
+            "bad" if (comparison.delta_pp or 0) < 0 else "",
+        ),
+        _card(
+            "McNemar exact p",
+            _html_p(significance.p_value),
+            _esc(significance.verdict)
+            + " &middot; %d regression(s) vs %d improvement(s)" % (significance.b, significance.c),
+            "bad" if significance.significant and significance.b > significance.c else "",
+        ),
+        _card(
+            "Accuracy 95% CI",
+            _html_ci(comparison.candidate_ci),
+            "Wilson &middot; baseline %s, candidate %s"
+            % (_esc(_html_ci(comparison.baseline_ci)), _esc(_html_ci(comparison.candidate_ci))),
+        ),
+        _card(
+            "Latency p50",
+            _esc(fmt_ms(cand.latency_p50)),
+            "baseline %s &middot; %s"
+            % (
+                _esc(fmt_ms(base.latency_p50)),
+                _esc(_html_delta_ms(base.latency_p50, cand.latency_p50)),
+            ),
+        ),
+        _card(
+            "Latency p95",
+            _esc(fmt_ms(cand.latency_p95)),
+            "baseline %s &middot; %s"
+            % (
+                _esc(fmt_ms(base.latency_p95)),
+                _esc(_html_delta_ms(base.latency_p95, cand.latency_p95)),
+            ),
+        ),
+        _card(
+            "Total cost",
+            _esc(fmt_usd(cand.cost_total)),
+            "baseline %s &middot; %s"
+            % (
+                _esc(fmt_usd(base.cost_total)),
+                _esc(_html_delta_usd(base.cost_total, cand.cost_total)),
+            ),
+        ),
+        _card(
+            "Cost / sample",
+            _esc(fmt_usd(cand.cost_mean)),
+            "baseline %s &middot; %s"
+            % (
+                _esc(fmt_usd(base.cost_mean)),
+                _esc(_html_delta_usd(base.cost_mean, cand.cost_mean)),
+            ),
+        ),
+        _continuous_card(comparison.latency_test),
+        _continuous_card(comparison.cost_test),
+        _card(
+            "Outcomes",
+            "%d matched" % comparison.matched,
+            "both pass %d &middot; improved %d &middot; regressed %d &middot; both fail %d"
+            % (
+                comparison.both_pass,
+                len(comparison.improvements),
+                len(comparison.regressions),
+                comparison.both_fail,
+            ),
+            "bad" if comparison.regressions else "",
+        ),
+    ]
+
+    rows = [_sample_row(row, "regressed") for row in comparison.regressions]
+    rows += [_sample_row(row, "improved") for row in comparison.improvements]
+    if not rows:
+        rows = ['<tr><td colspan="8" class="empty">No regressions or improvements.</td></tr>']
+
+    gate_html = ""
+    if gate is not None:
+        if gate.get("failed"):
+            reasons = ", ".join(_esc(reason) for reason in gate.get("reasons") or [])
+            gate_html = '<div class="gate fail">Gate failed: %s</div>' % reasons
+        else:
+            gate_html = '<div class="gate pass">Gate passed</div>'
+
+    notes_html = ""
+    if comparison.notes:
+        notes_html = '<section class="notes"><h2>Notes</h2><ul>%s</ul></section>' % "".join(
+            "<li>%s</li>" % _esc(note) for note in comparison.notes
+        )
+
+    missing_html = ""
+    if comparison.only_baseline or comparison.only_candidate:
+        missing_html = "<p>Missing samples: %d only in baseline, %d only in candidate.</p>" % (
+            len(comparison.only_baseline),
+            len(comparison.only_candidate),
+        )
+
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        "<title>eval-diff report</title>\n<style>%s</style>\n</head>\n<body>\n"
+        "<h1>eval-diff report</h1>\n"
+        '<p class="meta">baseline <span class="paths">%s</span> (%d samples) '
+        '&rarr; candidate <span class="paths">%s</span> (%d samples) &middot; '
+        "%d matched &middot; eval-diff %s</p>\n"
+        '<section class="cards">%s</section>\n%s\n'
+        "<h2>Samples</h2>\n%s\n"
+        '<div class="controls">'
+        '<input id="sample-search" type="search" placeholder="Search id, output, expected..." '
+        'aria-label="Search samples">'
+        '<select id="sample-status" aria-label="Filter by status">'
+        '<option value="">All statuses</option>'
+        '<option value="regressed">Regressed</option>'
+        '<option value="improved">Improved</option>'
+        "</select>"
+        '<span class="count" id="sample-count">%d samples</span>'
+        "</div>\n"
+        '<table id="samples"><thead><tr>'
+        "<th>ID</th><th>Status</th><th>Score</th><th>Latency</th><th>Cost</th>"
+        "<th>Expected</th><th>Baseline output</th><th>Candidate output</th>"
+        "</tr></thead><tbody>\n%s\n</tbody></table>\n"
+        "%s\n"
+        "<footer>Generated by eval-diff %s. Inputs are escaped as text; this file has no "
+        "external requests.</footer>\n"
+        "<script>%s</script>\n</body>\n</html>"
+        % (
+            _HTML_STYLE,
+            _esc(comparison.baseline_path),
+            comparison.baseline_samples,
+            _esc(comparison.candidate_path),
+            comparison.candidate_samples,
+            comparison.matched,
+            _esc(__version__),
+            "".join(cards),
+            gate_html,
+            missing_html,
+            len(rows),
+            "\n".join(rows),
+            notes_html,
+            _esc(__version__),
+            _HTML_SCRIPT,
+        )
+    )

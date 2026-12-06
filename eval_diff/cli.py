@@ -10,7 +10,7 @@ from . import __version__
 from .compare import compare, gate_failures
 from .errors import EvalDiffError
 from .records import load_records
-from .report import render_json, render_markdown, render_table
+from .report import render_html, render_json, render_markdown, render_table
 
 EXIT_OK = 0
 EXIT_INPUT = 1
@@ -41,11 +41,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("candidate", help="path to the candidate .jsonl results")
     parser.add_argument(
         "--format",
-        choices=["table", "markdown", "json"],
+        choices=["table", "markdown", "json", "html"],
         default="table",
-        help="output format (default: table); markdown is made for PR comments",
+        help=(
+            "output format (default: table); markdown is made for PR comments, html is a "
+            "self-contained report with KPI cards and a searchable sample table"
+        ),
     )
     parser.add_argument("-o", "--out", metavar="PATH", help="also write the report to PATH")
+    parser.add_argument(
+        "--html-out",
+        metavar="PATH",
+        help="also write a self-contained HTML report to PATH (works with any --format)",
+    )
     parser.add_argument(
         "--fail-on-regression",
         action="store_true",
@@ -167,11 +175,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         elif args.format == "json":
             text = render_json(comparison, gate)
+        elif args.format == "html":
+            text = render_html(comparison, gate)
         else:
             text = render_table(
                 comparison, args.show_regressions, args.show_improvements, args.max_width
             )
 
+        if args.html_out:
+            _write(render_html(comparison, gate), args.html_out)
         try:
             print(text)
         except BrokenPipeError:  # piping into head is fine

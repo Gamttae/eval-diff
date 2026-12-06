@@ -175,6 +175,8 @@ class DiffRow:
     score_candidate: Optional[float] = None
     latency_baseline: Optional[float] = None
     latency_candidate: Optional[float] = None
+    cost_baseline: Optional[float] = None
+    cost_candidate: Optional[float] = None
     expected: Optional[str] = None
     output_baseline: Optional[str] = None
     output_candidate: Optional[str] = None
@@ -223,6 +225,8 @@ def _row(record_id: str, base: Record, cand: Record) -> DiffRow:
         score_candidate=cand.score,
         latency_baseline=base.latency_ms,
         latency_candidate=cand.latency_ms,
+        cost_baseline=base.cost,
+        cost_candidate=cand.cost,
         expected=base.expected or cand.expected,
         output_baseline=base.output,
         output_candidate=cand.output,
